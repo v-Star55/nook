@@ -4,8 +4,13 @@ import http from "node:http";
 import dotenv from "dotenv";
 import bodyParser from "body-parser";
 import cors from "cors";
+import { connectToDatabase } from "./lib/db.js";
+import Room from "./db/model/room.js";
 
 dotenv.config();
+
+// Connect to MongoDB
+connectToDatabase();
 
 const app=express();
 
@@ -40,18 +45,40 @@ io.on("connection",(socket)=>{
   console.log("connection made");
 
   
-  socket.on("room:join",data=>{
-    const {emailId,roomId}=data;
-    console.log(`user ${emailId} joined the room ${roomId}`);
-    emailToSocketIdMap.set(emailId,socket.id);
-    socketIdToEmailMap.set(socket.id,emailId);
-    socket.join(roomId);
-    
-    // Broadcast to others in the room
-    socket.broadcast.to(roomId).emit("user:joined",{emailId});
-    
-    // Log the current state of maps for debugging
-    console.log("Joined Room:", roomId, "User:", emailId, "SocketId:", socket.id);
+  socket.on("room:join", async (data) => {
+    const { emailId, roomId, isCreator } = data;
+    try {
+      let room = await Room.findOne({ roomId });
+      if (room) {
+        if (room.isEnded) {
+          socket.emit("room:ended", { roomId });
+          return;
+        }
+      } else {
+        if (!isCreator) {
+          socket.emit("room:ended", { roomId });
+          return;
+        }
+        await Room.create({
+          roomId,
+          hostEmailId: emailId,
+          isEnded: false
+        });
+      }
+
+      console.log(`user ${emailId} joined the room ${roomId}`);
+      emailToSocketIdMap.set(emailId, socket.id);
+      socketIdToEmailMap.set(socket.id, emailId);
+      socket.join(roomId);
+      
+      // Broadcast to others in the room
+      socket.broadcast.to(roomId).emit("user:joined", { emailId });
+      
+      // Log the current state of maps for debugging
+      console.log("Joined Room:", roomId, "User:", emailId, "SocketId:", socket.id);
+    } catch (err) {
+      console.error("Error in room:join:", err);
+    }
   })
 
   socket.on("call:offer",({emailId,offer})=>{
@@ -75,14 +102,37 @@ io.on("connection",(socket)=>{
     io.to(socketId).emit("incoming:ice-candidate", { candidate, fromEmailId });
   });
 
-  socket.on("room:leave",data=>{
-    const {emailId,roomId}=data;
+  socket.on("room:leave", async (data) => {
+    const { emailId, roomId } = data;
     console.log(`user ${emailId} left the room ${roomId}`);
+    socket.broadcast.to(roomId).emit("room:ended", { roomId });
+    try {
+      await Room.findOneAndUpdate({ roomId }, { isEnded: true });
+    } catch (err) {
+      console.error("Error setting room isEnded to true in DB:", err);
+    }
     emailToSocketIdMap.delete(emailId);
     socketIdToEmailMap.delete(socket.id);
     socket.leave(roomId);
     console.log("Left Room:", roomId, "User:", emailId, "SocketId:", socket.id);
   })
+
+  socket.on("disconnecting", () => {
+    const emailId = socketIdToEmailMap.get(socket.id);
+    if (emailId) {
+      console.log(`user ${emailId} disconnecting`);
+      for (const room of socket.rooms) {
+        if (room !== socket.id) {
+          socket.to(room).emit("room:ended", { roomId: room });
+          Room.findOneAndUpdate({ roomId: room }, { isEnded: true }).catch((err) => {
+            console.error("Error setting room isEnded to true in DB on disconnect:", err);
+          });
+        }
+      }
+      emailToSocketIdMap.delete(emailId);
+      socketIdToEmailMap.delete(socket.id);
+    }
+  });
 
 })
 

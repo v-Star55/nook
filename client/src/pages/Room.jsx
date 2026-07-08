@@ -1,16 +1,23 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { useParams, useLocation } from 'react-router-dom'
+import { useParams, useLocation, useNavigate } from 'react-router-dom'
 import { useSocket } from '../context/SocketContext';
 import { usePeer } from "../context/PeerContext"
-import { useNavigate } from 'react-router-dom';
-import { BiVideo, BiVideoOff, BiMicrophone, BiMicrophoneOff, BiPhoneOff, BiUser } from 'react-icons/bi';
+import { getCookie, setCookie, deleteCookie } from '../utils/cookies';
+import ActiveSessionBlocked from '../components/ActiveSessionBlocked';
 
+// Sub-components
+import CheckingSession from '../components/room/CheckingSession';
+import MeetingEnded from '../components/room/MeetingEnded';
+import DirectJoinPrompt from '../components/room/DirectJoinPrompt';
+import RoomHeader from '../components/room/RoomHeader';
+import ControlBar from '../components/room/ControlBar';
 
 const Room = () => {
-  const { roomId } = useParams();
+  const { roomId, nanoid } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
-  const emailId = location.state?.emailId;
+  const [emailId, setEmailId] = useState(location.state?.emailId || "");
+  const isCreator = location.state?.isCreator || false;
   const socket = useSocket();
   const [myStream, setMyStream] = useState(null);
   const [mediaError, setMediaError] = useState(null);
@@ -25,7 +32,82 @@ const Room = () => {
   const streamRequested = useRef(false);
   const myVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
+  const myStreamRef = useRef(null);
+  const remoteEmailIdRef = useRef(null);
 
+  const uniqueRoomId = `${roomId}-${nanoid}`;
+
+  const [isCheckingSession, setIsCheckingSession] = useState(true);
+  const [isBlocked, setIsBlocked] = useState(false);
+  const [activePath, setActivePath] = useState('');
+  const [emailInput, setEmailInput] = useState("");
+  const [isMeetingEnded, setIsMeetingEnded] = useState(false);
+
+  // Check active session on mount
+  useEffect(() => {
+    const activeSession = getCookie('active_room_session');
+    if (activeSession) {
+      const channel = new BroadcastChannel('nook_session_channel');
+      let pongReceived = false;
+
+      const handleMessage = (event) => {
+        if (event.data?.type === 'PONG_ACTIVE_SESSION') {
+          pongReceived = true;
+          setActivePath(event.data.path || activeSession);
+          setIsBlocked(true);
+          setIsCheckingSession(false);
+        }
+      };
+
+      channel.addEventListener('message', handleMessage);
+      channel.postMessage({ type: 'PING_ACTIVE_SESSION' });
+
+      const timeoutId = setTimeout(() => {
+        if (!pongReceived) {
+          setCookie('active_room_session', window.location.pathname, 1);
+          setIsCheckingSession(false);
+        }
+        channel.removeEventListener('message', handleMessage);
+        channel.close();
+      }, 150);
+
+      return () => {
+        clearTimeout(timeoutId);
+        channel.removeEventListener('message', handleMessage);
+        channel.close();
+      };
+    } else {
+      setCookie('active_room_session', window.location.pathname, 1);
+      setIsCheckingSession(false);
+    }
+  }, []);
+
+  // Set BroadcastChannel responder if active, delete cookie on unload/unmount
+  useEffect(() => {
+    if (isCheckingSession || isBlocked) return;
+
+    const responderChannel = new BroadcastChannel('nook_session_channel');
+    const handlePing = (event) => {
+      if (event.data?.type === 'PING_ACTIVE_SESSION') {
+        responderChannel.postMessage({ type: 'PONG_ACTIVE_SESSION', path: window.location.pathname });
+      }
+    };
+
+    responderChannel.addEventListener('message', handlePing);
+    setCookie('active_room_session', window.location.pathname, 1);
+
+    const handleUnload = () => {
+      deleteCookie('active_room_session');
+    };
+    window.addEventListener('beforeunload', handleUnload);
+
+    return () => {
+      responderChannel.removeEventListener('message', handlePing);
+      responderChannel.close();
+      deleteCookie('active_room_session');
+      window.removeEventListener('beforeunload', handleUnload);
+    };
+  }, [isCheckingSession, isBlocked]);
 
   const getUserMediaStream = useCallback(async () => {
     if (streamRequested.current) return;
@@ -37,11 +119,8 @@ const Room = () => {
         audio: true
       });
 
-      sendStream(stream);
       setMyStream(stream);
-      if (myVideoRef.current) {
-        myVideoRef.current.srcObject = stream;
-      }
+      myStreamRef.current = stream;
 
     } catch (error) {
       console.error("getUserMedia Error:", error);
@@ -58,10 +137,11 @@ const Room = () => {
       }
       streamRequested.current = false; // Allow retry
     }
-  }, [sendStream])
+  }, [])
 
   const handleNewUserJoined = useCallback(async ({ emailId }) => {
     console.log("new user joined", emailId);
+    remoteEmailIdRef.current = emailId;
     setRemoteEmailId(emailId);
     const offer = await createOffer();
     socket.emit("call:offer", { emailId, offer });
@@ -69,6 +149,7 @@ const Room = () => {
 
   const handleIncomingOffer = useCallback(async ({ offer, fromEmailId }) => {
     console.log("Incoming offer from:", fromEmailId);
+    remoteEmailIdRef.current = fromEmailId;
     setRemoteEmailId(fromEmailId);
     const answer = await createAnswer(offer);
     if (answer) {
@@ -82,16 +163,15 @@ const Room = () => {
     await setRemoteAnswer(answer);
   }, [setRemoteAnswer])
 
-
   const handleNegotiationNeeded = useCallback(async () => {
-    if (!remoteEmailId) {
+    if (!remoteEmailIdRef.current) {
       console.log("Negotiation needed but no remote user found yet, skipping.");
       return;
     }
-    console.log("Negotiation needed for:", remoteEmailId);
+    console.log("Negotiation needed for:", remoteEmailIdRef.current);
     const offer = await createOffer();
-    socket.emit("call:offer", { emailId: remoteEmailId, offer });
-  }, [createOffer, socket, remoteEmailId])
+    socket.emit("call:offer", { emailId: remoteEmailIdRef.current, offer });
+  }, [createOffer, socket])
 
   const handleIncomingIceCandidate = useCallback(async ({ candidate }) => {
     console.log("incoming ice candidate", candidate);
@@ -122,22 +202,47 @@ const Room = () => {
     }
   };
 
-  useEffect(() => {
-    if (!myStream) {
-      getUserMediaStream();
+  const handleUserLeft = useCallback(({ emailId }) => {
+    console.log("user left:", emailId);
+    if (remoteEmailIdRef.current === emailId) {
+      remoteEmailIdRef.current = null;
+      setRemoteEmailId(null);
+      closePeer();
     }
-    return () => {
-      // Cleanup tracks on unmount
-      if (myStream) {
-        myStream.getTracks().forEach(track => track.stop());
-      }
-    };
-  }, [getUserMediaStream, myStream])
+  }, [closePeer]);
 
   useEffect(() => {
-    if (emailId && roomId && !hasJoined.current) {
-      console.log("Room mounted, joining:", { emailId, roomId });
-      socket.emit("room:join", { emailId, roomId });
+    if (myStream) {
+      console.log("Adding tracks of myStream to the peer connection");
+      sendStream(myStream);
+    }
+  }, [peer, myStream, sendStream]);
+
+  useEffect(() => {
+    if (isCheckingSession || isBlocked) return;
+    getUserMediaStream();
+    return () => {
+      // Cleanup tracks on unmount
+      if (myStreamRef.current) {
+        myStreamRef.current.getTracks().forEach(track => track.stop());
+        myStreamRef.current = null;
+      }
+    };
+  }, [isCheckingSession, isBlocked, getUserMediaStream])
+
+  useEffect(() => {
+    if (myVideoRef.current) {
+      console.log("Effect: Assigning local stream to video element", myStream);
+      myVideoRef.current.srcObject = myStream;
+    }
+  }, [myStream, emailId]);
+
+  useEffect(() => {
+    if (!emailId || isCheckingSession || isBlocked) return;
+
+    if (emailId && uniqueRoomId && !hasJoined.current) {
+      console.log("Room mounted, joining:", { emailId, roomId: uniqueRoomId, isCreator });
+      socket.emit("room:join", { emailId, roomId: uniqueRoomId, isCreator });
       hasJoined.current = true;
     }
 
@@ -145,11 +250,15 @@ const Room = () => {
     socket.on('incoming:offer', handleIncomingOffer)
     socket.on("call:accepted", handleCallAccepted);
     socket.on("incoming:ice-candidate", handleIncomingIceCandidate);
+    socket.on("user:left", handleUserLeft);
+    socket.on("room:ended", () => {
+      setIsMeetingEnded(true);
+    });
 
     const onIceCandidate = (event) => {
       if (event.candidate) {
         console.log("local ice candidate", event.candidate);
-        socket.emit("peer:ice-candidate", { emailId: remoteEmailId, candidate: event.candidate });
+        socket.emit("peer:ice-candidate", { emailId: remoteEmailIdRef.current, candidate: event.candidate });
       }
     };
 
@@ -161,77 +270,82 @@ const Room = () => {
       socket.off('incoming:offer', handleIncomingOffer)
       socket.off("call:accepted", handleCallAccepted);
       socket.off("incoming:ice-candidate", handleIncomingIceCandidate);
+      socket.off("user:left", handleUserLeft);
+      socket.off("room:ended");
       peer.removeEventListener("negotiationneeded", handleNegotiationNeeded);
       peer.removeEventListener("icecandidate", onIceCandidate);
     }
-  }, [handleNewUserJoined, handleIncomingOffer, handleCallAccepted, handleIncomingIceCandidate, handleNegotiationNeeded, socket, emailId, roomId, peer, remoteEmailId])
-
+  }, [handleNewUserJoined, handleIncomingOffer, handleCallAccepted, handleIncomingIceCandidate, handleNegotiationNeeded, handleUserLeft, socket, emailId, uniqueRoomId, peer, isCheckingSession, isBlocked, isCreator])
 
   useEffect(() => {
-    if (remoteStream && remoteVideoRef.current) {
-      console.log("Effect: Assigning remote stream to video element");
+    if (remoteVideoRef.current) {
+      console.log("Effect: Assigning remote stream to video element", remoteStream);
       remoteVideoRef.current.srcObject = remoteStream;
     }
   }, [remoteStream]);
 
-
   const handleLeaveCall = () => {
-    socket.emit("room:leave", { emailId, roomId });
+    socket.emit("room:leave", { emailId, roomId: uniqueRoomId });
     hasJoined.current = false;
     socket.off('user:joined', handleNewUserJoined)
     socket.off('incoming:offer', handleIncomingOffer)
     socket.off("call:accepted", handleCallAccepted);
     socket.off("incoming:ice-candidate", handleIncomingIceCandidate);
+    socket.off("user:left", handleUserLeft);
+    socket.off("room:ended");
     closePeer();
-    if (myStream) {
-      myStream.getTracks().forEach(track => track.stop());
+    if (myStreamRef.current) {
+      myStreamRef.current.getTracks().forEach(track => track.stop());
+      myStreamRef.current = null;
     }
     setMyStream(null);
     setMediaError(null);
     streamRequested.current = false;
+    deleteCookie('active_room_session');
     navigate("/");
   }
+
+  const handleJoinDirectly = (e) => {
+    e.preventDefault();
+    if (emailInput.trim() !== "") {
+      setEmailId(emailInput);
+    }
+  };
+
+  if (isCheckingSession) {
+    return <CheckingSession />;
+  }
+
+  if (isBlocked) {
+    return <ActiveSessionBlocked activePath={activePath} />;
+  }
+
+  if (isMeetingEnded) {
+    return <MeetingEnded />;
+  }
+
+  if (!emailId) {
+    return (
+      <DirectJoinPrompt
+        roomId={roomId}
+        emailInput={emailInput}
+        setEmailInput={setEmailInput}
+        onSubmit={handleJoinDirectly}
+      />
+    );
+  }
+
   return (
     <div className='flex flex-col min-h-screen w-screen mesh-gradient text-white items-center p-4 md:p-8 overflow-hidden'>
-
       {/* Top Navigation Bar */}
-      <header className='w-full max-w-7xl h-16 flex items-center justify-between px-6 rounded-2xl glass shadow-2xl mb-8 z-50 transform hover:scale-[1.01] transition-all duration-300'>
-        <div className="flex items-center gap-4">
-          <div className="w-3 h-3 bg-red-500 rounded-full animate-pulse shadow-[0_0_10px_rgba(239,68,68,0.5)]"></div>
-          <h1 className="text-sm md:text-lg font-medium tracking-tight bg-clip-text text-transparent bg-gradient-to-r from-white to-zinc-400">
-            Room: <span className="font-bold text-white">{roomId}</span>
-          </h1>
-          {remoteEmailId && (
-            <div className="hidden md:flex items-center gap-2 border-l border-zinc-800 ml-4 pl-4">
-              <span className="text-zinc-500 text-xs">CONNECTED WITH</span>
-              <span className="text-zinc-200 text-xs font-mono bg-zinc-800/50 px-2 py-0.5 rounded italic">
-                {remoteEmailId}
-              </span>
-            </div>
-          )}
-        </div>
-
-        <div className="flex items-center gap-4">
-          {mediaError && (
-            <div className="group relative flex items-center">
-              <div className="bg-red-500/20 text-red-400 text-[10px] md:text-xs px-3 py-1 transparent border border-red-500/30 rounded-full animate-pulse flex items-center gap-2 cursor-help">
-                <span className="hidden md:inline">SIGNAL STRETCH: </span> ⚠️ MEDIA ERROR
-              </div>
-              <div className="absolute top-full right-0 mt-2 w-48 p-2 bg-zinc-900 border border-zinc-800 rounded-lg text-[10px] text-zinc-400 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-50 shadow-2xl">
-                {mediaError}
-              </div>
-            </div>
-          )}
-          <div className="flex items-center gap-2 px-3 py-1 bg-zinc-800/30 rounded-lg border border-zinc-700/50">
-            <div className="w-1.5 h-1.5 bg-emerald-500 rounded-full shadow-[0_0_8px_rgba(16,185,129,0.5)]"></div>
-            <span className="text-[10px] uppercase tracking-widest text-emerald-500 font-bold">Secure Connection</span>
-          </div>
-        </div>
-      </header>
+      <RoomHeader 
+        roomId={roomId} 
+        remoteEmailId={remoteEmailId} 
+        mediaError={mediaError} 
+      />
 
       {/* Main Video Arena */}
       <main className="flex-1 w-full max-w-7xl flex flex-col md:flex-row items-center justify-center gap-6 relative pb-24">
-
         {/* Local Participant */}
         <div className={`group relative flex flex-col items-center transition-all duration-700 ease-out ${remoteStream ? 'w-full md:w-1/3' : 'w-full max-w-2xl'}`}>
           <div className="absolute top-4 left-4 z-10 flex items-center gap-2 px-2 py-1 bg-black/40 backdrop-blur-md rounded-md border border-white/10 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -243,6 +357,7 @@ const Room = () => {
               ref={myVideoRef}
               autoPlay
               playsInline
+              muted
               className="w-full h-full object-cover mirror"
               style={{ transform: 'scaleX(-1)' }}
             />
@@ -294,36 +409,19 @@ const Room = () => {
       </main>
 
       {/* Floating Control Bar */}
-      <nav className="fixed bottom-10 left-1/2 -translate-x-1/2 flex items-center gap-6 px-8 py-4 glass rounded-full shadow-[0_20px_50px_rgba(0,0,0,0.5)] border border-white/10 z-[100] transform active:scale-95 transition-transform duration-200">
-
-        <button onClick={handleAudioToggle} className="w-12 h-12 flex items-center justify-center rounded-full bg-zinc-800/50 hover:bg-zinc-700 text-zinc-300 transition-all hover:scale-110 active:scale-90 border border-zinc-700/50 group relative">
-        {isAudioOn ? <BiMicrophone className="w-5 h-5" /> : <BiMicrophoneOff className="w-5 h-5" />}
-          <span className="absolute -top-12 left-1/2 -translate-x-1/2 bg-zinc-900 px-2 py-1 rounded text-[10px] opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap border border-zinc-800">Toggle Mute</span>
-        </button>
-
-        <button onClick={handleVideoToggle} className="w-12 h-12 flex items-center justify-center rounded-full bg-zinc-800/50 hover:bg-zinc-700 text-zinc-300 transition-all hover:scale-110 active:scale-90 border border-zinc-700/50 group relative">
-        {isVideoOn ? <BiVideo className="w-5 h-5" /> : <BiVideoOff className="w-5 h-5" />}
-          <span className="absolute -top-12 left-1/2 -translate-x-1/2 bg-zinc-900 px-2 py-1 rounded text-[10px] opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap border border-zinc-800">Toggle Video</span>
-        </button>
-
-        <div className="w-px h-6 bg-zinc-800 mx-2"></div>
-
-        <button
-          onClick={handleLeaveCall}
-          className="px-6 h-12 flex items-center gap-3 rounded-full bg-red-600 hover:bg-red-500 text-white font-bold text-sm shadow-[0_0_20px_rgba(239,68,68,0.3)] transition-all hover:scale-105 active:scale-95 group relative"
-        >
-          <BiPhoneOff className="w-5 h-5 rotate-135" />
-          <span className="hidden md:inline uppercase tracking-widest text-[10px]">End Session</span>
-          <span className="absolute -top-12 left-1/2 -translate-x-1/2 bg-zinc-900 px-2 py-1 rounded text-[10px] opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap border border-zinc-800">Leave Room</span>
-        </button>
-      </nav>
+      <ControlBar 
+        isAudioOn={isAudioOn} 
+        isVideoOn={isVideoOn} 
+        onToggleAudio={handleAudioToggle} 
+        onToggleVideo={handleVideoToggle} 
+        onLeaveCall={handleLeaveCall} 
+      />
 
       {/* Background Decorative Elements */}
       <div className="fixed top-0 left-0 w-full h-full pointer-events-none opacity-50 z-0 overflow-hidden">
         <div className="absolute top-[-10%] left-[-10%] w-[40%] h-[40%] bg-indigo-900/10 rounded-full blur-[120px]"></div>
         <div className="absolute bottom-[-10%] right-[-10%] w-[40%] h-[40%] bg-purple-900/10 rounded-full blur-[120px]"></div>
       </div>
-
     </div>
   )
 }

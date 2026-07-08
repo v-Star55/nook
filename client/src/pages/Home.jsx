@@ -1,13 +1,50 @@
 import {useEffect, useState} from 'react'
 import { useNavigate } from "react-router-dom";
 import { useSocket } from '../context/SocketContext';
-
+import {nanoid} from 'nanoid';
+import { getCookie } from '../utils/cookies';
+import ActiveSessionBlocked from '../components/ActiveSessionBlocked';
 
 const Home = () => {
     const [emailId,setEmailId]=useState("");
     const [roomId,setRoomId]=useState("");
+    const [isBlocked, setIsBlocked] = useState(false);
+    const [activePath, setActivePath] = useState('');
     const navigate = useNavigate();
     const socket = useSocket();
+
+    useEffect(() => {
+      const activeSession = getCookie('active_room_session');
+      if (activeSession) {
+        const channel = new BroadcastChannel('nook_session_channel');
+        let pongReceived = false;
+
+        const handleMessage = (event) => {
+          if (event.data?.type === 'PONG_ACTIVE_SESSION') {
+            pongReceived = true;
+            setActivePath(event.data.path || activeSession);
+            setIsBlocked(true);
+          }
+        };
+
+        channel.addEventListener('message', handleMessage);
+        
+        // Ping other tabs
+        channel.postMessage({ type: 'PING_ACTIVE_SESSION' });
+
+        // Give other tabs 150ms to respond
+        const timeoutId = setTimeout(() => {
+          channel.removeEventListener('message', handleMessage);
+          channel.close();
+        }, 150);
+
+        return () => {
+          clearTimeout(timeoutId);
+          channel.removeEventListener('message', handleMessage);
+          channel.close();
+        };
+      }
+    }, []);
 
     useEffect(()=>{
       socket.on("connection",()=>{
@@ -22,9 +59,14 @@ const Home = () => {
 
   const handleSubmit=(e)=>{
     e.preventDefault();
+    const roomid=nanoid();
     if(emailId.trim() !== "" && roomId.trim() !== ""){
-      navigate(`/room/${roomId}`, { state: { emailId } });
+      navigate(`/room/${roomId}/${roomid}`, { state: { emailId, isCreator: true } });
     }
+  }
+
+  if (isBlocked) {
+    return <ActiveSessionBlocked activePath={activePath} />;
   }
 
 

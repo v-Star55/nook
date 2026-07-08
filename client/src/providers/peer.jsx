@@ -4,11 +4,11 @@ import { PeerContext } from '../context/PeerContext';
 export const PeerProvider=({children})=>{
     const [remoteStream,setRemoteStream]=useState(null);
     
-    const peer=useMemo(()=>new RTCPeerConnection({
-                iceServers: [
-          { urls: "stun:stun.l.google.com:19302" }
+    const [peer, setPeer] = useState(() => new RTCPeerConnection({
+        iceServers: [
+            { urls: "stun:stun.l.google.com:19302" }
         ]
-    }),[]);  // it gets the public ip of the user 
+    }));
 
     const createOffer=useCallback(async()=>{
         const offer=await peer.createOffer();
@@ -43,7 +43,13 @@ export const PeerProvider=({children})=>{
 
     const sendStream=useCallback(async(stream)=>{
         if (stream) {
-          stream.getTracks().forEach(track => peer.addTrack(track, stream));
+          const senders = peer.getSenders();
+          stream.getTracks().forEach(track => {
+            const alreadyAdded = senders.some(sender => sender.track === track);
+            if (!alreadyAdded) {
+              peer.addTrack(track, stream);
+            }
+          });
         }
       },[peer])
 
@@ -70,6 +76,11 @@ export const PeerProvider=({children})=>{
     const closePeer=useCallback(()=>{
         peer.close();
         setRemoteStream(null);
+        setPeer(new RTCPeerConnection({
+            iceServers: [
+                { urls: "stun:stun.l.google.com:19302" }
+            ]
+        }));
     },[peer])
 
     const contextValue = useMemo(() => ({

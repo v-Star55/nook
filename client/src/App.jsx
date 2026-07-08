@@ -10,7 +10,7 @@ function App() {
     <BrowserRouter>
       <Routes>
         <Route path="/" element={<Home />} />
-        <Route path="/room/:roomId" element={<Room />} />
+        <Route path="/room/:roomId/:nanoid" element={<Room />} />
       </Routes>
     </BrowserRouter>
   )
